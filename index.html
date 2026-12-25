@@ -730,10 +730,14 @@ async function loadForReport(worker,date){
 }
 
 // moves a set of jobs (by id) from one worker's round to another's, for the same date,
-// carrying over any progress (payment/price/note) already recorded against them
-async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
+// carrying over any progress (payment/price/note) already recorded against them.
+// Arriving jobs go to the top of the receiver's list — unless opts.returnTo says
+// where each one used to be (the Undo banner), in which case they go back there.
+// Returns where each moved job sat on the sender's list, for a later Undo
+// (or null if the move failed).
+async function moveJobsToWorker(fromWorker, toWorker, date, jobIds, opts){
+  opts = opts || {};
   if(!db){ toast('Not connected to the database'); return; }
-  const lookup = await loadCoordLookup();
   const idSet = new Set(jobIds);
 
   const fromJobsRef = doc(db,'workeriser',`jobs_${fromWorker}_${date}`);
@@ -742,8 +746,10 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
   const toProgRef = doc(db,'workeriser',`progress_${toWorker}_${date}`);
 
   let moving = [];
+  let returnTo = {};
   try{
     await runTransactionOnline(db, async (tx)=>{
+      returnTo = {};
       const [fromSnap, toSnap, fromProgSnap, toProgSnap] = await Promise.all([
         tx.get(fromJobsRef), tx.get(toJobsRef), tx.get(fromProgRef), tx.get(toProgRef)
       ]);
@@ -755,6 +761,13 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
       moving = source.filter(j=>idSet.has(j.id));
       const remaining = source.filter(j=>!idSet.has(j.id));
 
+      // note each job's spot — the job just above it, and its position — so Undo
+      // can put it back exactly there
+      const shown = sortJobsByListOrder(source);
+      shown.forEach((j,idx)=>{
+        if(idSet.has(j.id)) returnTo[j.id] = { after: idx>0 ? shown[idx-1].id : null, index: idx };
+      });
+
       moving.forEach(j=>{
         j.lastAssignedBy = fromWorker;
         if(fromProg[j.id]){
@@ -763,7 +776,7 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
         }
       });
 
-      const newToJobs = insertJobsIntoListInOrder(toJobs, moving, lookup);
+      const newToJobs = opts.returnTo ? placeJobsBack(toJobs, moving, opts.returnTo) : placeArrivingJobsAtTop(toJobs, moving);
 
       tx.set(fromJobsRef, { value: remaining, updatedAt: Date.now() });
       tx.set(toJobsRef, { value: newToJobs, updatedAt: Date.now() });
@@ -773,7 +786,7 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
   }catch(err){
     console.error('moveJobsToWorker transaction failed', err);
     toast('Connection problem moving the job — please try again');
-    return;
+    return null;
   }
 
   const meta = await getMeta();
@@ -811,6 +824,7 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
       });
     }catch(err){ console.error('main-job pointer update failed', err); }
   }
+  return returnTo;
 }
 
 // used from Select mode: sends the "front"/main job(s) to targetWorker as normal,
@@ -819,7 +833,6 @@ async function moveJobsToWorker(fromWorker, toWorker, date, jobIds){
 // by the sender if they're doing that part themselves
 async function splitAndSendJobs(fromWorker, date, jobIds, targetWorker){
   if(!db){ toast('Not connected to the database'); return; }
-  const lookup = await loadCoordLookup();
   const idSet = new Set(jobIds);
 
   const fromJobsRef = doc(db,'workeriser',`jobs_${fromWorker}_${date}`);
@@ -837,8 +850,11 @@ async function splitAndSendJobs(fromWorker, date, jobIds, targetWorker){
       const fromProg = fromProgSnap.exists() ? (fromProgSnap.data().value || {}) : {};
       const targetProg = targetProgSnap.exists() ? (targetProgSnap.data().value || {}) : {};
 
-      const splitting = source.filter(j=>idSet.has(j.id));
-      const remaining = source.filter(j=>!idSet.has(j.id));
+      // a job that's already one half of a split is never split again — that's what
+      // created duplicate back cards. It stays put, untouched, even if an older
+      // screen still offered to split it.
+      const alreadySplit = j=> !!(j.isSubJob || j.subJobWorker);
+      const splitting = source.filter(j=>idSet.has(j.id) && !alreadySplit(j));
       const newSubJobs = [];
       const newMains = [];
 
@@ -866,8 +882,14 @@ async function splitAndSendJobs(fromWorker, date, jobIds, targetWorker){
         }
       });
 
-      const senderList = insertJobsIntoListInOrder(remaining, newSubJobs, lookup);
-      const newTargetJobs = insertJobsIntoListInOrder(targetJobs, newMains, lookup);
+      // the back card that stays behind takes the original job's exact place on the
+      // sender's list, rather than being re-slotted by round order — so a job
+      // deliberately moved in that day's CSV (e.g. pulled to the start of the day)
+      // keeps its spot after it's split
+      const subByMainId = new Map(newSubJobs.map(sj=>[sj.mainJobId, sj]));
+      const senderList = source.map(j=> subByMainId.get(j.id) || j).filter(Boolean);
+      senderList.forEach((j,idx)=>{ j.order = idx; });
+      const newTargetJobs = placeArrivingJobsAtTop(targetJobs, newMains);
 
       tx.set(fromJobsRef, { value: senderList, updatedAt: Date.now() });
       tx.set(targetJobsRef, { value: newTargetJobs, updatedAt: Date.now() });
@@ -886,7 +908,6 @@ async function splitAndSendJobs(fromWorker, date, jobIds, targetWorker){
 // new "back" sub-card is created and sent straight to the chosen worker.
 async function splitAndKeepFront(fromWorker, date, jobIds, targetWorker){
   if(!db){ toast('Not connected to the database'); return; }
-  const lookup = await loadCoordLookup();
   const idSet = new Set(jobIds);
 
   const fromJobsRef = doc(db,'workeriser',`jobs_${fromWorker}_${date}`);
@@ -901,6 +922,7 @@ async function splitAndKeepFront(fromWorker, date, jobIds, targetWorker){
 
       const updatedSource = source.map(mainJob=>{
         if(!idSet.has(mainJob.id)) return mainJob;
+        if(mainJob.isSubJob || mainJob.subJobWorker) return mainJob; // already split — never split again
         const subJob = Object.assign({}, mainJob, {
           id: 'sub_' + mainJob.id + '_' + Date.now() + '_' + Math.random().toString(36).slice(2,7),
           isSubJob: true,
@@ -914,7 +936,7 @@ async function splitAndKeepFront(fromWorker, date, jobIds, targetWorker){
         return Object.assign({}, mainJob, { subJobWorker: targetWorker, subJobId: subJob.id });
       });
 
-      const newTargetJobs = insertJobsIntoListInOrder(targetJobs, newSubJobs, lookup);
+      const newTargetJobs = placeArrivingJobsAtTop(targetJobs, newSubJobs);
 
       tx.set(fromJobsRef, { value: updatedSource, updatedAt: Date.now() });
       tx.set(targetJobsRef, { value: newTargetJobs, updatedAt: Date.now() });
@@ -1043,7 +1065,13 @@ async function rejectSubJobEntirely(subWorker, subJob, date){
 // exactly what rejectSubJobEntirely already does.
 async function undoSplit(senderWorker, date, mainJobId, targetWorker, wasFront){
   if(wasFront){
-    await moveJobsToWorker(targetWorker, senderWorker, date, [mainJobId]);
+    // the back card left on the sender's list holds the job's original spot, so the
+    // job comes back to just after it, and takes its place once it's removed below
+    const targetJobs = await loadJobs(targetWorker, date);
+    const mj = (targetJobs||[]).find(j=>j.id===mainJobId);
+    const returnTo = (mj && mj.subJobWorker === senderWorker && mj.subJobId)
+      ? { [mainJobId]: { after: mj.subJobId, index: 0 } } : null;
+    await moveJobsToWorker(targetWorker, senderWorker, date, [mainJobId], returnTo ? { returnTo } : {});
   }
   const senderJobs = await loadJobs(senderWorker, date);
   const mainJob = (senderJobs||[]).find(j=>j.id===mainJobId);
@@ -1195,8 +1223,8 @@ async function healBrokenSplitLinks(date){
         delete newSub.subJobWorker;
         delete newSub.subJobId;
 
-        const targetJobsList = jobsByWorker.get(targetWorker) ? Array.from(jobsByWorker.get(targetWorker).values()) : [];
-        targetJobsList.push(newSub);
+        const existingTarget = jobsByWorker.get(targetWorker) ? Array.from(jobsByWorker.get(targetWorker).values()) : [];
+        const targetJobsList = placeArrivingJobsAtTop(existingTarget, [newSub]); // at the top, so the recreated card is seen
         await saveJobs(targetWorker, date, targetJobsList);
 
         const ownJobsList = Array.from(jobsByWorker.get(w).values());
@@ -1724,13 +1752,14 @@ document.addEventListener('visibilitychange', ()=>{
 // refreshes automatically if anything's changed — no manual refresh needed.
 let workerPollTimer = null;
 function jobIdsKey(jobs){ return (jobs||[]).map(j=>j.id).sort().join(','); }
-function startWorkerPoll(worker, date, currentJobs){
+function startWorkerPoll(worker, date, currentJobs, balanceWatch){
   if(workerPollTimer) clearInterval(workerPollTimer);
   const knownKey = jobIdsKey(currentJobs);
   const splitJobs = (currentJobs||[]).filter(j=>j.isSubJob || j.subJobWorker);
+  const watch = balanceWatch || []; // a customer's cards on other people's lists
 
   async function computeLinkedSignature(){
-    if(!splitJobs.length) return '';
+    if(!splitJobs.length && !watch.length) return '';
     // each worker's progress fetched once per check, however many splits share it
     const progCache = new Map();
     const progFor = w => { if(!progCache.has(w)) progCache.set(w, loadProgress(w, date)); return progCache.get(w); };
@@ -1748,7 +1777,12 @@ function startWorkerPoll(worker, date, currentJobs){
       }
       return '';
     }));
-    return parts.join('|');
+    const watchParts = await Promise.all(watch.map(async ({worker: w, jobId})=>{
+      const wp = await progFor(w);
+      const p = (wp||{})[jobId];
+      return p ? `${w}/${jobId}:${p.price||''}:${p.status||''}:${p.payment||''}` : `${w}/${jobId}:-`;
+    }));
+    return parts.concat(watchParts).join('|');
   }
 
   let knownLinkedSignature = null;
@@ -1762,7 +1796,7 @@ function startWorkerPoll(worker, date, currentJobs){
       render();
       return;
     }
-    if(splitJobs.length){
+    if(splitJobs.length || watch.length){
       if(knownLinkedSignature === null) knownLinkedSignature = await computeLinkedSignature();
       const freshSignature = await computeLinkedSignature();
       if(freshSignature !== knownLinkedSignature){
@@ -1905,26 +1939,148 @@ function sortJobsByRoundOrder(jobs, lookup){
   return jobs.slice().sort((a,b)=> roundOrderRank(a,lookup) - roundOrderRank(b,lookup));
 }
 
-// used when jobs arrive on a list via a move or split. The existing jobs on that
-// list keep their current relative order exactly as it already is — which may
-// include a deliberate manual reorder from that day's own CSV (e.g. a business
-// pulled to the very front of the morning so as not to disturb anyone later) —
-// since the round-order reference file has no idea that override exists and would
-// otherwise silently undo it. Only the newly-arriving jobs get positioned, slotted
-// in by round order relative to the list as it already stands.
-function insertJobsIntoListInOrder(existingJobs, newJobs, lookup){
-  const result = existingJobs.slice();
-  newJobs.forEach(newJob=>{
-    const newRank = roundOrderRank(newJob, lookup);
-    let insertAt = result.length;
-    for(let i=0;i<result.length;i++){
-      if(roundOrderRank(result[i], lookup) > newRank){
-        insertAt = i;
-        break;
-      }
-    }
-    result.splice(insertAt, 0, newJob);
+// used when jobs arrive on someone's list via a move, a split or a reject. They go
+// at the TOP of the list, in the order they were sent, so they're the next thing the
+// receiver sees and can't get lost further down. The receiver's own jobs keep
+// exactly the order they were already in (including any deliberate reorder from
+// that day's CSV). This matches how the vans work: on a shared van the other
+// person's list starts empty and fills from jobs sent over at each stop.
+/* ================= CUSTOMER BALANCE ACROSS CARDS ================= */
+// A customer can have more than one job card on the same day — e.g. the house every
+// month and the conservatory every other month, each with its own price — but only
+// one account balance. "Today's balance" on each of their cards therefore has to be:
+//   their balance owed + every one of their cards' prices today (unless skipped)
+//   − every payment taken on any of their cards today
+// whoever's list each card is on. A split job counts once (its front and back cards
+// are one job at one price), and payments on either half count.
+// Cards on this screen are read live as they're edited; cards on other people's
+// lists use what was last saved (and the screen refreshes when those change).
+
+// which customer a card belongs to — all of a customer's cards share this
+function customerKeyOf(job){ return job.customerId || ('addr:' + (job.address||'').trim().toLowerCase()); }
+
+function cardIsSkipped(card){ const b = card.querySelector('[data-action="skipped"]'); return !!(b && b.classList.contains('active-skipped')); }
+function cardNumber(card, sel){ const el = card.querySelector(sel); return el ? (parseFloat(el.value) || 0) : 0; }
+function savedPrice(p, job){ return (p && p.price !== undefined && p.price !== '' && !isNaN(parseFloat(p.price))) ? parseFloat(p.price) : (job.price || 0); }
+
+function showCardBalance(card, owed, anyCharged){
+  const labelEl = card.querySelector('.balance-label');
+  const valueEl = card.querySelector('.balance-value');
+  if(!valueEl) return;
+  if(labelEl) labelEl.textContent = anyCharged ? "Today's balance" : 'Current balance';
+  valueEl.dataset.owed = String(owed);
+  if(owed > 0.004) valueEl.innerHTML = `<b style="color:var(--red)">${money(owed)}</b>`;
+  else if(owed < -0.004) valueEl.innerHTML = `<b style="color:var(--green)">${money(-owed)} credit</b>`;
+  else valueEl.innerHTML = `<b style="color:var(--green)">£0.00</b>`;
+}
+
+// entries: every card for this date that might matter — { worker, job, prog, card }
+// where prog is that worker's progress and card is the DOM card if it's on this
+// screen (null if it's on someone else's list). Wires up each customer who has more
+// than one job today; returns the off-screen cards involved, for the refresh check.
+function wireCustomerBalances(entries, linkHandlers){
+  const groups = new Map();
+  entries.forEach(e=>{
+    const k = customerKeyOf(e.job);
+    if(!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
   });
+  const watched = [];
+  groups.forEach(group=>{
+    if(!group.some(e=>e.card)) return;
+    // one entry per real job: a split's front and back cards are the same job
+    const visits = new Map();
+    group.forEach(e=>{
+      const key = e.job.isSubJob ? `${e.job.mainJobWorker}|${e.job.mainJobId}` : `${e.worker}|${e.job.id}`;
+      if(!visits.has(key)) visits.set(key, { main:null, subs:[] });
+      if(e.job.isSubJob) visits.get(key).subs.push(e); else visits.get(key).main = e;
+    });
+    if(visits.size < 2) return; // just one job (split or not) — its own card already gets it right
+    function recompute(){
+      const debt = -(group[0].job.balance || 0);
+      let charge = 0, paid = 0, anyCharged = false;
+      visits.forEach(v=>{
+        let skipped, price;
+        if(v.main && v.main.card){ skipped = cardIsSkipped(v.main.card); price = cardNumber(v.main.card, '.price-input'); }
+        else if(v.main){ const p = (v.main.prog||{})[v.main.job.id] || {}; skipped = p.status === 'skipped'; price = savedPrice(p, v.main.job); }
+        else { const sub = v.subs.find(x=>x.card) || v.subs[0]; skipped = false; price = sub.card ? cardNumber(sub.card, '.price-input') : (sub.job.price || 0); }
+        if(!skipped){ charge += price; anyCharged = true; }
+      });
+      group.forEach(e=>{
+        paid += e.card ? cardNumber(e.card, '.pay-input') : (parseFloat(((e.prog||{})[e.job.id] || {}).payment) || 0);
+      });
+      const owed = debt + charge - paid;
+      group.forEach(e=>{ if(e.card) showCardBalance(e.card, owed, anyCharged); });
+      return owed;
+    }
+    group.forEach(e=>{
+      if(e.card){ linkHandlers.set(e.job.id, recompute); e.card._customerOwed = recompute; }
+      else watched.push({ worker: e.worker, jobId: e.job.id });
+    });
+    recompute();
+  });
+  return watched;
+}
+
+// a list in the order it's shown on screen (by saved position, ties kept as stored)
+function sortJobsByListOrder(jobs){
+  return jobs
+    .map((j,i)=>({ j, i }))
+    .sort((x,y)=> ((x.j.order ?? x.i) - (y.j.order ?? y.i)) || (x.i - y.i))
+    .map(x=>x.j);
+}
+
+function placeArrivingJobsAtTop(existingJobs, newJobs){
+  const arriving = new Set(newJobs.map(j=>j.id));
+  const keep = sortJobsByListOrder(existingJobs.filter(j=>!arriving.has(j.id))); // their own order, exactly as shown
+  const result = newJobs.concat(keep);
+  result.forEach((j,idx)=>{ j.order = idx; });
+  return result;
+}
+
+// after one send that mixed plain jobs and split halves: puts the jobs that just
+// arrived at the top of the receiver's list into the order they were on the sender's
+// list (a split half is matched by its original job). Only that top block changes.
+async function orderArrivedJobs(toWorker, date, senderOrder){
+  if(!db || !senderOrder.length) return;
+  const rank = new Map(senderOrder.map((id,i)=>[id,i]));
+  const keyOf = j=> (j.isSubJob && rank.has(j.mainJobId)) ? j.mainJobId : j.id;
+  const ref = doc(db,'workeriser',`jobs_${toWorker}_${date}`);
+  try{
+    await runTransactionOnline(db, async (tx)=>{
+      const snap = await tx.get(ref);
+      const list = sortJobsByListOrder(snap.exists() ? (snap.data().value || []) : []);
+      let n = 0;
+      while(n < list.length && rank.has(keyOf(list[n]))) n++; // the block that just arrived
+      if(n < 2) return;
+      const top = list.slice(0, n).sort((a,b)=> rank.get(keyOf(a)) - rank.get(keyOf(b)));
+      const result = top.concat(list.slice(n));
+      result.forEach((j,idx)=>{ j.order = idx; });
+      tx.set(ref, { value: result, updatedAt: Date.now() });
+    });
+  }catch(err){ console.error('orderArrivedJobs failed', err); }
+}
+
+// for Undo: puts jobs back where they were — straight after the job that was just
+// above each one, or at its old position if that job isn't on the list any more.
+// Done in old-position order, so a run of jobs sent together goes back as a run.
+// Anything with no record of where it was goes to the top, as usual.
+function placeJobsBack(existingJobs, newJobs, returnTo){
+  const arriving = new Set(newJobs.map(j=>j.id));
+  const list = sortJobsByListOrder(existingJobs.filter(j=>!arriving.has(j.id)));
+  const known = newJobs.filter(j=>returnTo[j.id]).sort((a,b)=> returnTo[a.id].index - returnTo[b.id].index);
+  const unknown = newJobs.filter(j=>!returnTo[j.id]);
+  known.forEach(j=>{
+    const r = returnTo[j.id];
+    let pos;
+    if(r.after === null) pos = 0;
+    else {
+      const k = list.findIndex(x=>x.id===r.after);
+      pos = k >= 0 ? k+1 : Math.min(r.index, list.length);
+    }
+    list.splice(pos, 0, j);
+  });
+  const result = unknown.concat(list);
   result.forEach((j,idx)=>{ j.order = idx; });
   return result;
 }
@@ -2243,6 +2399,12 @@ async function renderWorker(){
   const otherJobs = w => { if(!otherJobsCache.has(w)) otherJobsCache.set(w, loadJobs(w, date)); return otherJobsCache.get(w); };
   const otherProg = w => { if(!otherProgCache.has(w)) otherProgCache.set(w, loadProgress(w, date)); return otherProgCache.get(w); };
   const linkedDataMap = new Map();
+  // everyone else's list for today too, so a customer's other cards (e.g. their
+  // conservatory on someone else's list) count towards the balance shown here
+  const othersDayPromise = Promise.all(WORKERS.filter(w=>w!==worker).map(async w=>{
+    const [oj, op] = await Promise.all([otherJobs(w), otherProg(w)]);
+    return { w, jobs: oj || [], prog: op || {} };
+  }));
   await Promise.all(sorted.map(async j=>{
     if(j.isSubJob && j.mainJobWorker && j.mainJobId){
       const [mJobs, mProg] = await Promise.all([otherJobs(j.mainJobWorker), otherProg(j.mainJobWorker)]);
@@ -2292,7 +2454,10 @@ async function renderWorker(){
       const linked = linkedDataMap.get(job.id);
       let card;
       if(linked && linked.kind === 'sub'){
-        card = renderSubJobCard(worker,date,job,prog,linked.mainJob,linked.mainProg,refreshStats);
+        card = renderSubJobCard(worker,date,job,prog,linked.mainJob,linked.mainProg,refreshStats,null,null,()=>{
+          const fn = balanceLinkHandlers.get(job.id);
+          if(fn) fn();
+        });
       } else {
         card = renderJobCard(worker,date,job,prog,refreshStats,isSuper,null,checkDanglingCancelled,()=>{
           const fn = balanceLinkHandlers.get(job.id);
@@ -2316,45 +2481,12 @@ async function renderWorker(){
     renderGroup(completedJobs, (job,card)=>{ allCardMap.set(job.id, card); });
   }
 
-  // Some properties get split into two separate jobs on the same day (e.g. outside
-  // windows vs inside windows, only done if someone's in) — both share one real
-  // account balance, so their "today's balance" needs to reflect both jobs combined,
-  // live, on both cards, rather than each card presuming it's the only thing happening.
-  const addressGroups = new Map();
-  sorted.forEach(job=>{
-    if(job.isSubJob || job.subJobWorker) return; // split jobs share a balance via their own dedicated logic, not this grouping
-    if(!addressGroups.has(job.address)) addressGroups.set(job.address, []);
-    addressGroups.get(job.address).push(job);
-  });
-  addressGroups.forEach(groupJobs=>{
-    if(groupJobs.length < 2) return;
-    const groupCards = groupJobs.map(j=>allCardMap.get(j.id)).filter(Boolean);
-    if(groupCards.length < 2) return;
-    function recomputeLinkedBalance(){
-      const debt = -groupJobs[0].balance;
-      let chargeSum = 0, paymentSum = 0, allSkipped = true;
-      groupCards.forEach(c=>{
-        const isSkipped = c.querySelector('[data-action="skipped"]').classList.contains('active-skipped');
-        if(!isSkipped) allSkipped = false;
-        const price = parseFloat(c.querySelector('.price-input').value) || 0;
-        const payment = parseFloat(c.querySelector('.pay-input').value) || 0;
-        if(!isSkipped) chargeSum += price; // presumes each job happens unless explicitly skipped, same rule as a single card
-        paymentSum += payment;
-      });
-      const owedAfter = debt + chargeSum - paymentSum;
-      groupCards.forEach(c=>{
-        const labelEl = c.querySelector('.balance-label');
-        const valueEl = c.querySelector('.balance-value');
-        if(labelEl) labelEl.textContent = allSkipped ? 'Current balance' : "Today's balance";
-        valueEl.dataset.owed = String(owedAfter);
-        if(owedAfter > 0.004) valueEl.innerHTML = `<b style="color:var(--red)">${money(owedAfter)}</b>`;
-        else if(owedAfter < -0.004) valueEl.innerHTML = `<b style="color:var(--green)">${money(-owedAfter)} credit</b>`;
-        else valueEl.innerHTML = `<b style="color:var(--green)">£0.00</b>`;
-      });
-    }
-    groupJobs.forEach(j=> balanceLinkHandlers.set(j.id, recomputeLinkedBalance));
-    recomputeLinkedBalance();
-  });
+  // a customer with more than one card today (e.g. house + conservatory) has one
+  // balance across all of them, whichever list each card is on
+  const othersDay = await othersDayPromise;
+  const balanceEntries = sorted.map(j=>({ worker, job: j, prog, card: allCardMap.get(j.id) || null }));
+  othersDay.forEach(({w, jobs: oj, prog: op})=> oj.forEach(j=> balanceEntries.push({ worker: w, job: j, prog: op, card: null })));
+  const balanceWatch = wireCustomerBalances(balanceEntries, balanceLinkHandlers);
 
   // footer summary / finish
   bar.className = 'summary-bar';
@@ -2400,12 +2532,19 @@ async function renderWorker(){
           const backIdsArr = ids.filter(id=>backIds.has(id));
           const normalIds = ids.filter(id=>!frontIds.has(id) && !backIds.has(id));
           btn.disabled = true;
-          if(normalIds.length) await moveJobsToWorker(worker, target, date, normalIds);
+          const returnTo = normalIds.length ? await moveJobsToWorker(worker, target, date, normalIds) : null;
           if(frontIdsArr.length) await splitAndSendJobs(worker, date, frontIdsArr, target);
           if(backIdsArr.length) await splitAndKeepFront(worker, date, backIdsArr, target);
+          // plain jobs and split halves are sent separately, so with a mix the last
+          // lot would end up on top — put them back in the order they were on this list
+          const kinds = [normalIds, frontIdsArr, backIdsArr].filter(a=>a.length).length;
+          if(kinds > 1){
+            const senderOrder = sortJobsByListOrder(jobs).map(j=>j.id).filter(id=>allIds.has(id));
+            await orderArrivedJobs(target, date, senderOrder);
+          }
           const splitTotal = frontIdsArr.length + backIdsArr.length;
           toast(`Sent ${ids.length} job${ids.length===1?'':'s'} to ${target}${splitTotal ? ` (${splitTotal} split)` : ''}`);
-          state.lastMove = { from:worker, to:target, date, ids: normalIds, frontSplitIds: frontIdsArr, backSplitIds: backIdsArr };
+          state.lastMove = { from:worker, to:target, date, ids: normalIds, frontSplitIds: frontIdsArr, backSplitIds: backIdsArr, returnTo: returnTo || {} };
           render();
         };
       });
@@ -2423,7 +2562,10 @@ async function renderWorker(){
         let frontWrap = card.querySelector('.job-front-wrap');
         let backWrap = card.querySelector('.job-back-wrap');
         const jobObj = todoJobs.find(j=>j.id===jobId);
-        const isSub = !!(jobObj && jobObj.isSubJob);
+        // either half of a split job (the back card, or the front card that still has
+        // a back card out with someone) gets just the one box: it can be moved as it
+        // is, but splitting it again would make a duplicate back card
+        const isSub = !!(jobObj && (jobObj.isSubJob || jobObj.subJobWorker));
         if(selectMode){
           card.classList.add('selectable');
           if(!cb){
@@ -2512,7 +2654,7 @@ async function renderWorker(){
 
     // show an Undo banner for the most recent move Simon made from this list
     if(state.lastMove && state.lastMove.from===worker && state.lastMove.date===date){
-      const { to, ids, frontSplitIds, backSplitIds } = state.lastMove;
+      const { to, ids, frontSplitIds, backSplitIds, returnTo } = state.lastMove;
       const plainIds = ids || [];
       const frontIdsArr = frontSplitIds || [];
       const backIdsArr = backSplitIds || [];
@@ -2530,11 +2672,11 @@ async function renderWorker(){
         moveBarContainer.appendChild(banner);
         banner.querySelector('#undoMoveBtn').onclick = async ()=>{
           banner.remove();
-          if(plainIds.length) await moveJobsToWorker(to, worker, date, plainIds);
-          await Promise.all([
-            ...frontIdsArr.map(id=> undoSplit(worker, date, id, to, true)),
-            ...backIdsArr.map(id=> undoSplit(worker, date, id, to, false))
-          ]);
+          if(plainIds.length) await moveJobsToWorker(to, worker, date, plainIds, { returnTo: returnTo || {} });
+          // one at a time: each split undo rewrites this list, and running them side
+          // by side could have one undo the other's change
+          for(const id of frontIdsArr) await undoSplit(worker, date, id, to, true);
+          for(const id of backIdsArr) await undoSplit(worker, date, id, to, false);
           toast(`Brought back ${totalCount} job${totalCount===1?'':'s'}`);
           state.pendingSelection = [...plainIds, ...frontIdsArr, ...backIdsArr];
           delete state.lastMove;
@@ -2566,7 +2708,7 @@ async function renderWorker(){
     }
     return;
   }
-  startWorkerPoll(worker, date, jobs);
+  startWorkerPoll(worker, date, jobs, balanceWatch);
   armScreenGuard();
 }
 
@@ -2935,12 +3077,48 @@ function renderJobCard(worker,date,job,prog,refreshStats,isSuper,onReassigned,on
   const frontSplitBadge = card.querySelector('.front-split-badge');
   if(frontSplitBadge){
     frontSplitBadge.onclick = async ()=>{
-      if(!confirm(`This job is split with ${job.subJobWorker} doing the back. Convert to front-only? This removes their "back" card completely — use this if you can only do the front today (e.g. a locked gate).`)) return;
+      const badgeText = frontSplitBadge.textContent;
       frontSplitBadge.disabled = true;
-      frontSplitBadge.textContent = 'Removing…';
-      const subWorkerJobs = await loadJobs(job.subJobWorker, date);
+      // look at the back card first: if the back has already been cleaned or paid
+      // for, making this front-only would be wrong, and deleting that card would
+      // lose the payment recorded on it
+      const [subWorkerJobs, subProg] = await Promise.all([loadJobs(job.subJobWorker, date), loadProgress(job.subJobWorker, date)]);
       const subJob = (subWorkerJobs||[]).find(j=>j.id===job.subJobId);
-      if(subJob) await rejectSubJobEntirely(job.subJobWorker, subJob, date);
+      const sp = (subJob && (subProg||{})[subJob.id]) || {};
+      const backPaid = parseFloat(sp.payment) || 0;
+      if(subJob && (sp.status === 'done' || backPaid > 0.004)){
+        const what = sp.status === 'done'
+          ? `${job.subJobWorker} has already marked the back as done${backPaid > 0.004 ? ` and taken £${backPaid.toFixed(2)}` : ''}`
+          : `${job.subJobWorker} has already taken £${backPaid.toFixed(2)} on the back card`;
+        alert(`Can't make this front-only: ${what}.\n\nIf that's a mistake, ${job.subJobWorker} needs to undo it on their card first.`);
+        frontSplitBadge.disabled = false;
+        return;
+      }
+      if(!confirm(`This job is split with ${job.subJobWorker} doing the back. Convert to front-only? This removes their "back" card completely — use this if you can only do the front today (e.g. a locked gate).`)){
+        frontSplitBadge.disabled = false;
+        return;
+      }
+      frontSplitBadge.textContent = 'Removing…';
+      if(subJob){
+        await rejectSubJobEntirely(job.subJobWorker, subJob, date);
+      } else {
+        // the back card has already gone (a broken link) — just clear the split from
+        // this card, so it doesn't stay half-split with the front price applied
+        try{
+          const ref = doc(db,'workeriser',`jobs_${worker}_${date}`);
+          await runTransactionOnline(db, async (tx)=>{
+            const snap = await tx.get(ref);
+            const jobs = snap.exists() ? (snap.data().value || []) : [];
+            tx.set(ref, { value: jobs.map(j=> j.id===job.id ? (({subJobWorker,subJobId,...rest})=>rest)(j) : j), updatedAt: Date.now() });
+          });
+        }catch(err){
+          console.error('clearing broken split link failed', err);
+          toast('Connection problem — please try again');
+          frontSplitBadge.disabled = false;
+          frontSplitBadge.textContent = badgeText;
+          return;
+        }
+      }
       const frontPriceToUse = (customFrontPrices[job.id] !== undefined && customFrontPrices[job.id] !== null) ? customFrontPrices[job.id] : job.frontPrice;
       await persist(current=>{ current.price = frontPriceToUse.toFixed(2); current.frontApplied = true; });
       toast('Converted to front-only — removed the back card');
@@ -2953,7 +3131,10 @@ function renderJobCard(worker,date,job,prog,refreshStats,isSuper,onReassigned,on
     payAutoBtn.onclick = ()=>{
       const notCleaned = currentStatus === 'skipped';
       const chargeToday = notCleaned ? 0 : currentPrice();
-      const owedBeforeThisPayment = debt + chargeToday - linkedPayment;
+      // a customer with more than one card today: clear their whole balance, all cards included
+      const owedBeforeThisPayment = card._customerOwed
+        ? card._customerOwed() + (parseFloat(payInput.value) || 0)
+        : debt + chargeToday - linkedPayment;
       if(owedBeforeThisPayment > 0.004){
         payInput.value = owedBeforeThisPayment.toFixed(2);
         updateOwedAfter();
@@ -2997,7 +3178,7 @@ function renderJobCard(worker,date,job,prog,refreshStats,isSuper,onReassigned,on
 // the shared balance, and a single Done button. No Skip/Cancel here — if the main
 // card ends up skipped or cancelled, this card gets rejected back automatically,
 // since the main card already reports that outcome for the whole job.
-function renderSubJobCard(worker,date,job,prog,mainJob,mainProg,refreshStats,onReassigned,onQueueAssignment){
+function renderSubJobCard(worker,date,job,prog,mainJob,mainProg,refreshStats,onReassigned,onQueueAssignment,onBalanceChange){
   const p = prog[job.id] || { status:'todo', payment:'', note:'' };
   const card = document.createElement('div');
   card.className = `card job-card sub-job-card status-${p.status}`;
@@ -3114,14 +3295,14 @@ function renderSubJobCard(worker,date,job,prog,mainJob,mainProg,refreshStats,onR
   };
 
   payInput.addEventListener('input', ()=>{
-    updateOwedAfter();
+    updateOwedAfter(); if(onBalanceChange) onBalanceChange();
     persist(current=>{ current.payment = payInput.value; });
     scheduleReflow(job.id, worker, date);
   });
   payInput.addEventListener('blur', ()=>{
     if(payInput.value !== ''){
       payInput.value = (parseFloat(payInput.value)||0).toFixed(2);
-      updateOwedAfter();
+      updateOwedAfter(); if(onBalanceChange) onBalanceChange();
       persist(current=>{ current.payment = payInput.value; });
     }
   });
@@ -3130,10 +3311,12 @@ function renderSubJobCard(worker,date,job,prog,mainJob,mainProg,refreshStats,onR
   if(payAutoBtn){
     payAutoBtn.onclick = ()=>{
       const chargeToday = mainNotCleaned ? 0 : currentPrice();
-      const owedBeforeThisPayment = debt + chargeToday - mainPayment;
+      const owedBeforeThisPayment = card._customerOwed
+        ? card._customerOwed() + (parseFloat(payInput.value) || 0) // customer with more than one card: clear it all
+        : debt + chargeToday - mainPayment;
       if(owedBeforeThisPayment > 0.004){
         payInput.value = owedBeforeThisPayment.toFixed(2);
-        updateOwedAfter();
+        updateOwedAfter(); if(onBalanceChange) onBalanceChange();
         persist(current=>{ current.payment = payInput.value; });
         scheduleReflow(job.id, worker, date);
       }
@@ -3150,14 +3333,14 @@ function renderSubJobCard(worker,date,job,prog,mainJob,mainProg,refreshStats,onR
   }
 
   priceInput.addEventListener('input', ()=>{
-    updateOwedAfter();
+    updateOwedAfter(); if(onBalanceChange) onBalanceChange();
     persistMainPrice(priceInput.value);
     scheduleReflow(job.id, worker, date);
   });
   priceInput.addEventListener('blur', ()=>{
     if(priceInput.value !== ''){
       priceInput.value = currentPrice().toFixed(2);
-      updateOwedAfter();
+      updateOwedAfter(); if(onBalanceChange) onBalanceChange();
       persistMainPrice(priceInput.value);
     }
   });
@@ -3955,7 +4138,10 @@ async function renderAdminDayManagement(main, header){
         const mainJob = (job.isSubJob && job.mainJobWorker && job.mainJobId) ? jobsByWorker.get(job.mainJobWorker)?.get(job.mainJobId) : null;
         if(mainJob){
           // confirmed-valid link — show it exactly as the worker's own screen would
-          cardEl = renderSubJobCard(w, date, job, prog, mainJob, progByWorker.get(job.mainJobWorker) || {}, null, loadAndRender, queueAssignmentChange);
+          cardEl = renderSubJobCard(w, date, job, prog, mainJob, progByWorker.get(job.mainJobWorker) || {}, null, loadAndRender, queueAssignmentChange, ()=>{
+            const fn = balanceLinkHandlers.get(job.id);
+            if(fn) fn();
+          });
         } else {
           cardEl = renderJobCard(w, date, job, prog, null, true, loadAndRender, null, ()=>{
             const fn = balanceLinkHandlers.get(job.id);
@@ -3966,45 +4152,8 @@ async function renderAdminDayManagement(main, header){
         cardMap.set(job.id, cardEl);
       });
 
-      // same property split into two jobs (e.g. outside vs inside windows) share one
-      // real account balance — keep both cards' "today's balance" in sync, live,
-      // same as the worker's own screen and the single-worker Day Management view
-      const addressGroups = new Map();
-      flat.forEach(({job})=>{
-        if(job.isSubJob || job.subJobWorker) return; // split jobs share a balance via their own dedicated logic, not this grouping
-        if(!addressGroups.has(job.address)) addressGroups.set(job.address, []);
-        addressGroups.get(job.address).push(job);
-      });
-      addressGroups.forEach(groupJobs=>{
-        if(groupJobs.length < 2) return;
-        const groupCards = groupJobs.map(j=>cardMap.get(j.id)).filter(Boolean);
-        if(groupCards.length < 2) return;
-        function recomputeLinkedBalance(){
-          const debt = -groupJobs[0].balance;
-          let chargeSum = 0, paymentSum = 0, allSkipped = true;
-          groupCards.forEach(c=>{
-            const skippedBtn = c.querySelector('[data-action="skipped"]');
-            const isSkipped = skippedBtn ? skippedBtn.classList.contains('active-skipped') : false;
-            if(!isSkipped) allSkipped = false;
-            const price = parseFloat(c.querySelector('.price-input').value) || 0;
-            const payment = parseFloat(c.querySelector('.pay-input').value) || 0;
-            if(!isSkipped) chargeSum += price;
-            paymentSum += payment;
-          });
-          const owedAfter = debt + chargeSum - paymentSum;
-          groupCards.forEach(c=>{
-            const labelEl = c.querySelector('.balance-label');
-            const valueEl = c.querySelector('.balance-value');
-            if(labelEl) labelEl.textContent = allSkipped ? 'Current balance' : "Today's balance";
-            valueEl.dataset.owed = String(owedAfter);
-            if(owedAfter > 0.004) valueEl.innerHTML = `<b style="color:var(--red)">${money(owedAfter)}</b>`;
-            else if(owedAfter < -0.004) valueEl.innerHTML = `<b style="color:var(--green)">${money(-owedAfter)} credit</b>`;
-            else valueEl.innerHTML = `<b style="color:var(--green)">£0.00</b>`;
-          });
-        }
-        groupJobs.forEach(j=> balanceLinkHandlers.set(j.id, recomputeLinkedBalance));
-        recomputeLinkedBalance();
-      });
+      // a customer with more than one card today shares one balance across them all
+      wireCustomerBalances(flat.map(({worker:w, job, prog})=>({ worker:w, job, prog, card: cardMap.get(job.id) || null })), balanceLinkHandlers);
       return;
     }
 
@@ -4132,7 +4281,10 @@ async function renderAdminDayManagement(main, header){
       // isSuper=true hides the Reject button, which is meant for field workers, not admin edits
       const linked = linkedMainMap.get(job.id);
       const cardEl = linked
-        ? renderSubJobCard(worker, date, job, prog, linked.mainJob, linked.mainProg, null, loadAndRender, queueAssignmentChange)
+        ? renderSubJobCard(worker, date, job, prog, linked.mainJob, linked.mainProg, null, loadAndRender, queueAssignmentChange, ()=>{
+            const fn = dmBalanceLinkHandlers.get(job.id);
+            if(fn) fn();
+          })
         : renderJobCard(worker, date, job, prog, null, true, loadAndRender, null, ()=>{
             const fn = dmBalanceLinkHandlers.get(job.id);
             if(fn) fn();
@@ -4159,44 +4311,15 @@ async function renderAdminDayManagement(main, header){
       });
     });
 
-    // same property split into two jobs (e.g. outside vs inside windows) share one
-    // real account balance — keep both cards' "today's balance" in sync, live
-    const dmAddressGroups = new Map();
-    sorted.forEach(job=>{
-      if(job.isSubJob || job.subJobWorker) return; // split jobs share a balance via their own dedicated logic, not this grouping
-      if(!dmAddressGroups.has(job.address)) dmAddressGroups.set(job.address, []);
-      dmAddressGroups.get(job.address).push(job);
-    });
-    dmAddressGroups.forEach(groupJobs=>{
-      if(groupJobs.length < 2) return;
-      const groupCards = groupJobs.map(j=>dmCardMap.get(j.id)).filter(Boolean);
-      if(groupCards.length < 2) return;
-      function recomputeLinkedBalance(){
-        const debt = -groupJobs[0].balance;
-        let chargeSum = 0, paymentSum = 0, allSkipped = true;
-        groupCards.forEach(c=>{
-          const skippedBtn = c.querySelector('[data-action="skipped"]');
-          const isSkipped = skippedBtn ? skippedBtn.classList.contains('active-skipped') : false;
-          if(!isSkipped) allSkipped = false;
-          const price = parseFloat(c.querySelector('.price-input').value) || 0;
-          const payment = parseFloat(c.querySelector('.pay-input').value) || 0;
-          if(!isSkipped) chargeSum += price; // presumes each job happens unless explicitly skipped, same rule as a single card
-          paymentSum += payment;
-        });
-        const owedAfter = debt + chargeSum - paymentSum;
-        groupCards.forEach(c=>{
-          const labelEl = c.querySelector('.balance-label');
-          const valueEl = c.querySelector('.balance-value');
-          if(labelEl) labelEl.textContent = allSkipped ? 'Current balance' : "Today's balance";
-          valueEl.dataset.owed = String(owedAfter);
-          if(owedAfter > 0.004) valueEl.innerHTML = `<b style="color:var(--red)">${money(owedAfter)}</b>`;
-          else if(owedAfter < -0.004) valueEl.innerHTML = `<b style="color:var(--green)">${money(-owedAfter)} credit</b>`;
-          else valueEl.innerHTML = `<b style="color:var(--green)">£0.00</b>`;
-        });
-      }
-      groupJobs.forEach(j=> dmBalanceLinkHandlers.set(j.id, recomputeLinkedBalance));
-      recomputeLinkedBalance();
-    });
+    // a customer with more than one card today shares one balance across them all,
+    // including any of their cards on other people's lists
+    const dmOthers = await Promise.all(WORKERS.filter(w=>w!==worker).map(async w=>{
+      const [oj, op] = await Promise.all([loadJobs(w, date), loadProgress(w, date)]);
+      return { w, jobs: oj || [], prog: op || {} };
+    }));
+    const dmEntries = sorted.map(j=>({ worker, job: j, prog, card: dmCardMap.get(j.id) || null }));
+    dmOthers.forEach(({w, jobs: oj, prog: op})=> oj.forEach(j=> dmEntries.push({ worker: w, job: j, prog: op, card: null })));
+    wireCustomerBalances(dmEntries, dmBalanceLinkHandlers);
   }
 
   card.querySelector('#dmGo').onclick = ()=> loadAndRender();
